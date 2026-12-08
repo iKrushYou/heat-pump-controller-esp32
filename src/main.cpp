@@ -1,23 +1,26 @@
 // HomeKit bridge for Mitsubishi mini-splits (CN105 via SwiCago HeatPump) on ESP32 + HomeSpan.
 //
-// HomeKit model (one accessory, services in this fixed order so HomeKit/HA ids stay stable):
-//   Thermostat  target: Off / Heat / Cool / Auto           (+ setpoint, Auto thresholds)
-//   Fan         Active + RotationSpeed 0..5                (0=QUIET 1=AUTO 2..5 = speed 1..4)
-//   Slat        swing + tilt
-//   Switch      "Dehumidify" (DRY mode)                    (optional, see DeviceConfig)
+// HomeKit model (one accessory; service order and IIDs are kept stable, see setup()):
+//   HeaterCooler  Active + Heat / Cool / Auto target, thresholds        (the "air conditioner")
+//   Fan           Active + RotationSpeed 0..5                (0=QUIET 1=AUTO 2..5 = speed 1..4)
+//   Slat          swing + tilt
+//   Switch        "Dehumidify" (DRY mode)                    (optional, see DeviceConfig)
 //
-// How unit modes map to HomeKit (power ON unless stated):
-//   HEAT / COOL / AUTO -> thermostat Heat / Cool / Auto, fan Active=1
-//   FAN                -> thermostat Off, fan Active=1             (fan-only; used by the HA coil-dry automation)
-//   DRY                -> thermostat Off, fan Active=0, Dehumidify=1
-//   power OFF          -> thermostat Off, fan Active=0, Dehumidify=0
+// How unit modes map to HomeKit:
+//   HEAT / COOL / AUTO -> HeaterCooler Active=1 with target Heat / Cool / Auto, fan Active=1
+//   FAN                -> HeaterCooler Active=0, fan Active=1      (fan-only; used by the HA coil-dry automation)
+//   DRY                -> HeaterCooler Active=0, fan Active=0, Dehumidify=1
+//   power OFF          -> HeaterCooler Active=0, fan Active=0, Dehumidify=0
+//   (the HeaterCooler target is only updated while the unit is heating/cooling/auto, so it remembers the last one)
 //
 // Write rules (HomeKit -> unit):
-//   thermostat Heat/Cool/Auto -> unit on in that mode
-//   thermostat Off            -> unit off (cancels fan-only and dehumidify)
-//   fan Active=1              -> if thermostat is Off: unit on in FAN mode; if heating/cooling: no mode change
+//   HeaterCooler Active=1     -> unit on in the target mode
+//   HeaterCooler Active=0     -> unit off (cancels fan-only and dehumidify) unless fan Active=1 is in the same write -> FAN
+//   HeaterCooler target       -> mode change while the unit is heating/cooling/auto; remembered only while it is off
+//   fan Active=1              -> if HeaterCooler is inactive: unit on in FAN mode; if heating/cooling: no mode change
 //   fan Active=0              -> unit off
 //   Dehumidify on / off       -> DRY mode / unit off (only if it was in DRY)
+//   Setpoint                  -> Heat: heating threshold, Cool: cooling threshold, Auto: midpoint of the two
 #include <Arduino.h>
 #include <HomeSpan.h>
 #include <HeatPump.h>
@@ -26,17 +29,17 @@
 #include "DeviceConfig.h"
 #include "HpSync.h"
 
-#define FIRMWARE_VERSION "0.11"
+#define FIRMWARE_VERSION "0.12"
 
 HeatPump heatPump;
 HpSync hpSync;
 
-// Thermostat
+// HeaterCooler
 SpanCharacteristic *temperatureDisplayUnits;
 SpanCharacteristic *currentTemperature;
-SpanCharacteristic *targetTemperature;
-SpanCharacteristic *currentHeatingCoolingState;   // 0 off, 1 heat, 2 cool
-SpanCharacteristic *targetHeatingCoolingState;    // 0 off, 1 heat, 2 cool, 3 auto
+SpanCharacteristic *hcActive;                     // 0 inactive, 1 active
+SpanCharacteristic *hcCurrentState;               // 0 inactive, 1 idle, 2 heating, 3 cooling
+SpanCharacteristic *hcTargetState;                // 0 auto, 1 heat, 2 cool
 SpanCharacteristic *coolingThresholdTemperature;
 SpanCharacteristic *heatingThresholdTemperature;
 
@@ -78,8 +81,9 @@ static float snapTemp(float t) {
 // ---------------------------------------------------------------- unit <-> HomeKit mapping
 
 struct HkView {
-    int target = 0;     // TargetHeatingCoolingState
-    int current = 0;    // CurrentHeatingCoolingState
+    int active = 0;         // HeaterCooler Active
+    int current = 0;        // CurrentHeaterCoolerState
+    int target = -1;        // TargetHeaterCoolerState, -1 = leave as is (unit is not heating/cooling/auto)
     int fanActive = 0;
     int dehumidify = 0;
 };
@@ -90,13 +94,13 @@ static HkView viewFor(const char *power, const char *mode, float setpoint) {
     if (!power || strcmp(power, "ON") != 0 || !mode) return v;
 
     if (strcmp(mode, "HEAT") == 0) {
-        v.target = 1; v.current = 1; v.fanActive = 1;
+        v.active = 1; v.target = 1; v.current = 2; v.fanActive = 1;
     } else if (strcmp(mode, "COOL") == 0) {
-        v.target = 2; v.current = 2; v.fanActive = 1;
+        v.active = 1; v.target = 2; v.current = 3; v.fanActive = 1;
     } else if (strcmp(mode, "AUTO") == 0) {
         // The unit does not say whether it is heating or cooling in AUTO; infer from room vs setpoint.
         const float room = currentTemperature->getVal<float>();
-        v.target = 3; v.current = (room < setpoint) ? 1 : 2; v.fanActive = 1;
+        v.active = 1; v.target = 0; v.current = (room < setpoint) ? 2 : 3; v.fanActive = 1;
     } else if (strcmp(mode, "FAN") == 0) {
         v.fanActive = 1;
     } else if (strcmp(mode, "DRY") == 0) {
@@ -109,8 +113,7 @@ static const char *modeForTarget(int target) {
     switch (target) {
         case 1: return "HEAT";
         case 2: return "COOL";
-        case 3: return "AUTO";
-        default: return "FAN";   // not reached for target 0 in practice
+        default: return "AUTO";
     }
 }
 
@@ -163,12 +166,16 @@ static void publishSettings(const heatpumpSettings &s) {
     const float setpoint = constrain(s.temperature, HP_MIN_TEMP_C, HP_MAX_TEMP_C);
     const HkView v = viewFor(s.power, s.mode, setpoint);
 
-    setIfChangedF(targetTemperature, setpoint);
-    setIfChangedF(heatingThresholdTemperature, constrain(setpoint - AUTO_THRESHOLD_BAND_C, HP_MIN_TEMP_C, HP_MAX_TEMP_C));
-    setIfChangedF(coolingThresholdTemperature, constrain(setpoint + AUTO_THRESHOLD_BAND_C, HP_MIN_TEMP_C, HP_MAX_TEMP_C));
+    // The unit has one setpoint. Heat/Cool publish it on both thresholds (HA reads the one that matches the
+    // target); Auto spreads it +/- AUTO_THRESHOLD_BAND_C so HomeKit shows a range.
+    const int shownTarget = (v.target >= 0) ? v.target : hcTargetState->getVal();
+    const float band = (shownTarget == 0) ? AUTO_THRESHOLD_BAND_C : 0.0f;
+    setIfChangedF(heatingThresholdTemperature, constrain(setpoint - band, HP_MIN_TEMP_C, HP_MAX_TEMP_C));
+    setIfChangedF(coolingThresholdTemperature, constrain(setpoint + band, HP_MIN_TEMP_C, HP_MAX_TEMP_C));
 
-    setIfChanged<int>(targetHeatingCoolingState, v.target);
-    setIfChanged<int>(currentHeatingCoolingState, v.current);
+    if (v.target >= 0) setIfChanged<int>(hcTargetState, v.target);
+    setIfChanged<int>(hcActive, v.active);
+    setIfChanged<int>(hcCurrentState, v.current);
     setIfChanged<int>(fanActive, v.fanActive);
     setIfChanged<int>(dehumidifyOn, v.dehumidify);
     setIfChanged<int>(fanRotationSpeed, speedForFanName(s.fan));
@@ -190,23 +197,30 @@ static void publishRoomTemp(float celsius) {
 static void onHomeKitWrite() {
     HpWrite w;
 
-    const int target = targetHeatingCoolingState->getNewVal();
-    const int oldTarget = targetHeatingCoolingState->getVal();
-    const bool targetWritten = targetHeatingCoolingState->updated();
-    const bool activeWritten = fanActive->updated();
-    const int active = fanActive->getNewVal();
+    const bool activeWritten = hcActive->updated();
+    const int active = hcActive->getNewVal();
+    const bool targetWritten = hcTargetState->updated();
+    const int target = hcTargetState->getNewVal();
+    const bool hcWasActive = hcActive->getVal() == 1;
+    const bool fanActiveWritten = fanActive->updated();
+    const int fanActiveNew = fanActive->getNewVal();
     const bool dehumWritten = dehumidifyOn && dehumidifyOn->updated();
 
     // --- power / mode
-    if (targetWritten) {
-        if (target != 0) {
-            w.power = "ON";
-            w.mode = modeForTarget(target);
-        } else if (activeWritten && active == 1) {
-            w.power = "ON";          // "Off" and "fan on" in one write = fan-only
+    if (activeWritten && active == 0) {
+        if (fanActiveWritten && fanActiveNew == 1) {
+            w.power = "ON";          // "off" and "fan on" in one write = fan-only
             w.mode = "FAN";
         } else {
-            w.power = "OFF";         // thermostat Off = unit fully off, cancels fan-only/dry
+            w.power = "OFF";         // HeaterCooler inactive = unit fully off, cancels fan-only/dry
+        }
+    } else if (activeWritten) {
+        w.power = "ON";
+        w.mode = modeForTarget(target);
+    } else if (targetWritten) {
+        if (hcWasActive) {           // mode change; while the unit is off/fan/dry the target is only remembered
+            w.power = "ON";
+            w.mode = modeForTarget(target);
         }
     } else if (dehumWritten) {
         if (dehumidifyOn->getNewVal() == 1) {
@@ -215,32 +229,39 @@ static void onHomeKitWrite() {
         } else if (dehumidifyOn->getVal() == 1) {
             w.power = "OFF";         // switching dehumidify off ends DRY
         }
-    } else if (activeWritten) {
-        if (active == 0) {
+    } else if (fanActiveWritten) {
+        if (fanActiveNew == 0) {
             w.power = "OFF";         // fan off = unit off
-        } else if (oldTarget == 0 && fanActive->getVal() == 0) {
+        } else if (!hcWasActive && fanActive->getVal() == 0) {
             w.power = "ON";          // was off or drying; heating/cooling/fan-only are left alone
             w.mode = "FAN";
         }
     }
 
-    // --- setpoint. In Auto the HomeKit range is mapped to the unit's single setpoint (midpoint).
-    const int effectiveTarget = targetWritten ? target : oldTarget;
-    if (targetTemperature->updated()) {
-        w.hasTemp = true;
-        w.temperature = snapTemp(targetTemperature->getNewVal<float>());
-    }
-    if ((heatingThresholdTemperature->updated() || coolingThresholdTemperature->updated()) && effectiveTarget == 3) {
-        w.hasTemp = true;
-        w.temperature = snapTemp((heatingThresholdTemperature->getNewVal<float>() +
-                                  coolingThresholdTemperature->getNewVal<float>()) / 2.0f);
+    // --- setpoint. Heat uses the heating threshold, Cool the cooling threshold, and in Auto the HomeKit range is
+    // mapped to the unit's single setpoint (midpoint).
+    const bool heatingWritten = heatingThresholdTemperature->updated();
+    const bool coolingWritten = coolingThresholdTemperature->updated();
+    if (heatingWritten || coolingWritten) {
+        const int mode = targetWritten ? target : hcTargetState->getVal();
+        if (mode == 1 && heatingWritten) {
+            w.hasTemp = true;
+            w.temperature = snapTemp(heatingThresholdTemperature->getNewVal<float>());
+        } else if (mode == 2 && coolingWritten) {
+            w.hasTemp = true;
+            w.temperature = snapTemp(coolingThresholdTemperature->getNewVal<float>());
+        } else if (mode == 0) {
+            w.hasTemp = true;
+            w.temperature = snapTemp((heatingThresholdTemperature->getNewVal<float>() +
+                                      coolingThresholdTemperature->getNewVal<float>()) / 2.0f);
+        }
     }
 
     // --- fan speed. A speed of 0 means QUIET, but Apple Home also sends a lone 0 when you tap or drag the slider
     // to the bottom. Only honour 0 as QUIET while the fan is (or is being turned) on.
     if (fanRotationSpeed->updated()) {
         const int speed = fanRotationSpeed->getNewVal();
-        if (!(speed == 0 && active == 0)) w.fan = fanNameFor(speed);
+        if (!(speed == 0 && fanActiveNew == 0)) w.fan = fanNameFor(speed);
     }
 
     // --- vane
@@ -251,9 +272,11 @@ static void onHomeKitWrite() {
     // Show the predicted result right away (only on characteristics this write didn't set itself).
     if (w.power) {
         const char *mode = w.mode ? w.mode : "";
-        const HkView v = viewFor(w.power, mode, w.hasTemp ? w.temperature : targetTemperature->getVal<float>());
-        setUnlessWritten(targetHeatingCoolingState, v.target);
-        setUnlessWritten(currentHeatingCoolingState, v.current);
+        const float sp = w.hasTemp ? w.temperature : heatingThresholdTemperature->getVal<float>();
+        const HkView v = viewFor(w.power, mode, sp);
+        if (v.target >= 0) setUnlessWritten(hcTargetState, v.target);
+        setUnlessWritten(hcActive, v.active);
+        setUnlessWritten(hcCurrentState, v.current);
         setUnlessWritten(fanActive, v.fanActive);
         setUnlessWritten(dehumidifyOn, v.dehumidify);
     }
@@ -262,15 +285,15 @@ static void onHomeKitWrite() {
 
 // ---------------------------------------------------------------- HomeKit services
 
-struct ThermostatController final : Service::Thermostat {
-    ThermostatController() {
+struct HeaterCoolerController final : Service::HeaterCooler {
+    HeaterCoolerController() {
+        // Characteristic order fixes the IIDs: TemperatureDisplayUnits=11 and CurrentTemperature=12 are the same
+        // IIDs the old Thermostat service used, so HA keeps the sensor and unit-select entities.
         temperatureDisplayUnits = new Characteristic::TemperatureDisplayUnits(1); // 1 = Fahrenheit
         currentTemperature = new Characteristic::CurrentTemperature(21);
-        targetTemperature = new Characteristic::TargetTemperature(21);
-        targetTemperature->setRange(HP_MIN_TEMP_C, HP_MAX_TEMP_C, 0.5);
-        currentHeatingCoolingState = new Characteristic::CurrentHeatingCoolingState();
-        targetHeatingCoolingState = new Characteristic::TargetHeatingCoolingState();
-        // range is the HAP default 0..3 (off/heat/cool/auto)
+        hcActive = new Characteristic::Active();
+        hcCurrentState = new Characteristic::CurrentHeaterCoolerState();
+        hcTargetState = new Characteristic::TargetHeaterCoolerState();   // 0 auto, 1 heat, 2 cool (HAP default range)
         coolingThresholdTemperature = new Characteristic::CoolingThresholdTemperature(22);
         coolingThresholdTemperature->setRange(HP_MIN_TEMP_C, HP_MAX_TEMP_C, 0.5);
         heatingThresholdTemperature = new Characteristic::HeatingThresholdTemperature(20);
@@ -370,8 +393,10 @@ void setup() {
     }
     // Deliberately NOT enableAutoUpdate()/enableExternalUpdate(): HpSync does all writing and verifying.
 
-    // Service order is part of the HomeKit/HA identity of each entity: do not reorder, only append.
-    new ThermostatController();
+    // Service order and IIDs are part of the HomeKit/HA identity of each entity: do not reorder, only append.
+    // The HeaterCooler takes the Thermostat's old IID 10 and uses 11..17 like it did; the Fan is pinned back to 18.
+    new HeaterCoolerController();
+    homeSpan.resetIID(18);
     new FanController();
     new SlatController();
     if (deviceConfig.dehumidify) new DehumidifySwitch();
