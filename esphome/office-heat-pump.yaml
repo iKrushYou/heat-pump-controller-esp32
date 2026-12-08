@@ -88,8 +88,7 @@ climate:
     # remote_temperature_keepalive_interval: 20s
     vertical_vane_select:
       name: Vertical Vane
-    horizontal_vane_select:
-      name: Horizontal Vane
+    # No horizontal_vane_select: this unit has no horizontal vane.
     compressor_frequency_sensor:
       name: Compressor Frequency
       entity_category: diagnostic
