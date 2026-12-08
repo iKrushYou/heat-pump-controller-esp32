@@ -1,7 +1,7 @@
 // HomeKit bridge for Mitsubishi mini-splits (CN105 via SwiCago HeatPump) on ESP32 + HomeSpan.
 //
 // HomeKit model (one accessory; service order and IIDs are kept stable, see setup()):
-//   HeaterCooler  Active + Heat / Cool / Auto target, thresholds        (the "air conditioner")
+//   HeaterCooler  Active + Heat / Cool / Auto target, thresholds, RotationSpeed 0..3, SwingMode  (the "air conditioner")
 //   Fan           Active + RotationSpeed 0..5                (0=QUIET 1=AUTO 2..5 = speed 1..4)
 //   Slat          swing + tilt
 //   Switch        "Dehumidify" (DRY mode)                    (optional, see DeviceConfig)
@@ -20,6 +20,8 @@
 //   fan Active=1              -> if HeaterCooler is inactive: unit on in FAN mode; if heating/cooling: no mode change
 //   fan Active=0              -> unit off
 //   Dehumidify on / off       -> DRY mode / unit off (only if it was in DRY)
+//   HeaterCooler speed        -> 0 AUTO (never powers off), 1 low = speed 1, 2 medium = speed 2, 3 high = speed 4
+//   HeaterCooler / Slat swing -> vane SWING; swing off restores the vane position from before swinging
 //   Setpoint                  -> Heat: heating threshold, Cool: cooling threshold, Auto: midpoint of the two
 #include <Arduino.h>
 #include <HomeSpan.h>
@@ -42,6 +44,8 @@ SpanCharacteristic *hcCurrentState;               // 0 inactive, 1 idle, 2 heati
 SpanCharacteristic *hcTargetState;                // 0 auto, 1 heat, 2 cool
 SpanCharacteristic *coolingThresholdTemperature;
 SpanCharacteristic *heatingThresholdTemperature;
+SpanCharacteristic *hcRotationSpeed;              // 0 auto, 1 low, 2 medium, 3 high (what HA's fan modes map onto)
+SpanCharacteristic *hcSwingMode;
 
 // Fan
 SpanCharacteristic *fanActive;
@@ -50,7 +54,7 @@ SpanCharacteristic *fanRotationSpeed;
 // Slat
 SpanCharacteristic *currentSlatState;   // 0 fixed, 2 swinging
 SpanCharacteristic *slatType;
-SpanCharacteristic *swingMode;
+SpanCharacteristic *slatSwingMode;
 SpanCharacteristic *currentTiltAngle;
 SpanCharacteristic *targetTiltAngle;
 
@@ -141,15 +145,52 @@ static int speedForFanName(const char *fan) {
     return 1;
 }
 
+// HeaterCooler RotationSpeed (HA fan modes off/low/medium/high = 0..3) <-> unit fan.
+// 0 means "auto", not "off": power is Active's job, so dragging the slider to the bottom can never switch the unit off.
+// Several unit speeds share a step on the way back (QUIET/1 -> low, 2/3 -> medium, 4 -> high); writing a step gives
+// 1, 2 or 4, so what HA writes always reads back as the same step.
+static const char *fanNameForHcSpeed(int speed) {
+    switch (speed) {
+        case 1: return "1";
+        case 2: return "2";
+        case 3: return "4";
+        default: return "AUTO";
+    }
+}
+
+static int hcSpeedForFanName(const char *fan) {
+    if (!fan || strcmp(fan, "AUTO") == 0) return 0;
+    if (strcmp(fan, "QUIET") == 0 || strcmp(fan, "1") == 0) return 1;
+    if (strcmp(fan, "2") == 0 || strcmp(fan, "3") == 0) return 2;
+    return 3;   // "4"
+}
+
+// Last vane position that was not SWING, so turning swing off puts the louver back where it was.
+static const char *lastVane = "AUTO";
+
+static const char *canonicalVane(const char *vane) {
+    static const char *const names[] = {"AUTO", "1", "2", "3", "4", "5"};
+    for (const char *n : names)
+        if (vane && strcmp(vane, n) == 0) return n;
+    return "AUTO";
+}
+
 static const char *vaneFromHomeKit() {
-    if (swingMode->getNewVal() == 1) return "SWING";
-    const int tilt = targetTiltAngle->getNewVal();
-    if (tilt < 0) return "AUTO";
-    if (tilt < 15) return "1";
-    if (tilt < 30) return "2";
-    if (tilt < 45) return "3";
-    if (tilt < 60) return "4";
-    return "5";
+    const bool swingWritten = hcSwingMode->updated() || slatSwingMode->updated();
+    const int swing = hcSwingMode->updated() ? hcSwingMode->getNewVal()
+                    : slatSwingMode->updated() ? slatSwingMode->getNewVal()
+                    : hcSwingMode->getVal();
+    if (swing == 1) return "SWING";
+    if (targetTiltAngle->updated()) {
+        const int tilt = targetTiltAngle->getNewVal();
+        if (tilt < 0) return "AUTO";
+        if (tilt < 15) return "1";
+        if (tilt < 30) return "2";
+        if (tilt < 45) return "3";
+        if (tilt < 60) return "4";
+        return "5";
+    }
+    return swingWritten ? lastVane : nullptr;
 }
 
 // ---------------------------------------------------------------- unit -> HomeKit
@@ -179,10 +220,13 @@ static void publishSettings(const heatpumpSettings &s) {
     setIfChanged<int>(fanActive, v.fanActive);
     setIfChanged<int>(dehumidifyOn, v.dehumidify);
     setIfChanged<int>(fanRotationSpeed, speedForFanName(s.fan));
+    setIfChanged<int>(hcRotationSpeed, hcSpeedForFanName(s.fan));
 
     const bool swing = strcmp(s.vane, "SWING") == 0;
+    if (!swing) lastVane = canonicalVane(s.vane);
     setIfChanged<int>(currentSlatState, swing ? 2 : 0);
-    setIfChanged<int>(swingMode, swing ? 1 : 0);
+    setIfChanged<int>(slatSwingMode, swing ? 1 : 0);
+    setIfChanged<int>(hcSwingMode, swing ? 1 : 0);
 }
 
 static void publishRoomTemp(float celsius) {
@@ -257,15 +301,17 @@ static void onHomeKitWrite() {
         }
     }
 
-    // --- fan speed. A speed of 0 means QUIET, but Apple Home also sends a lone 0 when you tap or drag the slider
-    // to the bottom. Only honour 0 as QUIET while the fan is (or is being turned) on.
-    if (fanRotationSpeed->updated()) {
+    // --- fan speed. Fan service: 0 means QUIET, but Apple Home also sends a lone 0 when you tap or drag the slider
+    // to the bottom, so only honour 0 as QUIET while the fan is (or is being turned) on. HeaterCooler speed: 0 is AUTO.
+    if (hcRotationSpeed->updated()) {
+        w.fan = fanNameForHcSpeed(hcRotationSpeed->getNewVal());
+    } else if (fanRotationSpeed->updated()) {
         const int speed = fanRotationSpeed->getNewVal();
         if (!(speed == 0 && fanActiveNew == 0)) w.fan = fanNameFor(speed);
     }
 
     // --- vane
-    if (swingMode->updated() || targetTiltAngle->updated()) w.vane = vaneFromHomeKit();
+    if (hcSwingMode->updated() || slatSwingMode->updated() || targetTiltAngle->updated()) w.vane = vaneFromHomeKit();
 
     if (w.empty()) return;
 
@@ -279,6 +325,17 @@ static void onHomeKitWrite() {
         setUnlessWritten(hcCurrentState, v.current);
         setUnlessWritten(fanActive, v.fanActive);
         setUnlessWritten(dehumidifyOn, v.dehumidify);
+    }
+    // Keep the two fan speed characteristics and the two swing characteristics in step right away.
+    if (w.fan) {
+        setUnlessWritten(hcRotationSpeed, hcSpeedForFanName(w.fan));
+        setUnlessWritten(fanRotationSpeed, speedForFanName(w.fan));
+    }
+    if (w.vane) {
+        const int swing = strcmp(w.vane, "SWING") == 0 ? 1 : 0;
+        setUnlessWritten(hcSwingMode, swing);
+        setUnlessWritten(slatSwingMode, swing);
+        setUnlessWritten(currentSlatState, swing ? 2 : 0);
     }
     hpSync.queue(w);
 }
@@ -298,6 +355,12 @@ struct HeaterCoolerController final : Service::HeaterCooler {
         coolingThresholdTemperature->setRange(HP_MIN_TEMP_C, HP_MAX_TEMP_C, 0.5);
         heatingThresholdTemperature = new Characteristic::HeatingThresholdTemperature(20);
         heatingThresholdTemperature->setRange(HP_MIN_TEMP_C, HP_MAX_TEMP_C, 0.5);
+        // The Fan service starts at IID 18, so the characteristics added in 0.12 live past the end of the old
+        // layout (Switch ends at 29). HA only needs the service and these characteristic types, not contiguous IIDs.
+        homeSpan.resetIID(30);
+        hcRotationSpeed = new Characteristic::RotationSpeed(0);
+        hcRotationSpeed->setRange(0, 3, 1);   // HA computes low/medium/high from (min+1 .. max) = 1..3
+        hcSwingMode = new Characteristic::SwingMode();
     }
 
     boolean update() override {
@@ -328,7 +391,7 @@ struct SlatController final : Service::Slat {
     SlatController() {
         currentSlatState = new Characteristic::CurrentSlatState();
         slatType = new Characteristic::SlatType(1);
-        swingMode = new Characteristic::SwingMode();
+        slatSwingMode = new Characteristic::SwingMode();
         currentTiltAngle = new Characteristic::CurrentTiltAngle();
         targetTiltAngle = new Characteristic::TargetTiltAngle();
     }
