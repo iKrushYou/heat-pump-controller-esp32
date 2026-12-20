@@ -1,11 +1,19 @@
-# Office Heat Pump: ESPHome trial
+# ESPHome firmware (Home Assistant)
 
-ESPHome config for ONE unit (Office) using
+ESPHome configs for the Office, Kitchen and Bedroom units, using
 [echavet/MitsubishiCN105ESPHome](https://github.com/echavet/MitsubishiCN105ESPHome), pinned to tag
-`2026.11.1` (needs ESPHome 2025.7+; built with 2026.11.2). The HomeSpan firmware in `src/` is untouched.
-Bedroom and Kitchen stay on HomeSpan.
+`2026.11.1` (needs ESPHome 2025.7+; built with 2026.11.2). The older HomeKit firmware is in
+[`../homespan`](../homespan/README.md).
 
-- Device `office-heat-pump`, friendly name "Office Heat Pump" -> `climate.office_heat_pump`
+| Config | Home Assistant entity |
+|---|---|
+| `office-heat-pump.yaml` | `climate.office_heat_pump` |
+| `kitchen-heat-pump.yaml` | `climate.kitchen_heat_pump` |
+| `bedroom-heat-pump.yaml` | `climate.bedroom_heat_pump` |
+
+The three files differ only in their names, so make any other change in all of them. The examples below use
+Office.
+
 - ESP32 DevKit v1, CN105 on UART2: unit TX -> GPIO16 (RX2), unit RX -> GPIO17 (TX2), 2400 baud
   (same pins as `Serial2` defaults in the HomeSpan build). LED GPIO2 is the ESPHome `status_led`.
 - No `hardware_settings:` block on purpose (see Safety).
@@ -48,18 +56,19 @@ Power over USB only for the first flash and test: connect just GND/RX2/TX2 to th
 
 ## Roll back to HomeSpan
 
-Rollback images (gitignored, in `.private/rollback/`): `v0.11` (built from `main`, what Office ran) and
-`v0.12` (built from branch `heatercooler-service`). Each has bootloader, partition table, boot_app0 and app.
+Rollback images (gitignored, in `.private/rollback/`): `v0.11` (source: commit `a8fb883`) and
+`v0.12` (source: the current `homespan/` folder). Each has bootloader, partition table, boot_app0 and app.
 
 ```bash
-esphome/rollback-homespan.sh 0.11 /dev/cu.usbserial-XXXX
+# from the repo root
+homespan/rollback-homespan.sh 0.11 /dev/cu.usbserial-XXXX
 # optional: restore the saved NVS so pairing/config come back
 /opt/homebrew/opt/esphome/libexec/bin/python -m esptool --port /dev/cu.usbserial-XXXX write_flash 0x9000 .private/rollback/nvs-office.bin
 ```
 
-Or rebuild from source: check out the branch and `pio run -e esp32doit-devkit-v1 -t upload`. Without the
+Or rebuild from source: in `homespan/`, run `pio run -e esp32doit-devkit-v1 -t upload`. Without the
 NVS backup the board comes up unconfigured (re-enter name, Wi-Fi and OTA password with HomeSpan's serial
-commands, then re-pair in HomeKit). `0.11` is on `main`; `0.12` is only on `heatercooler-service`.
+commands, then re-pair in HomeKit).
 
 ## Remote temperature
 
