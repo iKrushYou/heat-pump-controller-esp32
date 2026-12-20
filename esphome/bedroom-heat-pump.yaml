@@ -1,0 +1,129 @@
+# Bedroom mitsubishi mini-split on ESP32 DevKit v1 via CN105, using
+# https://github.com/echavet/MitsubishiCN105ESPHome (pinned to a release tag).
+# Deliberately NO `hardware_settings:` block (can alter unit behaviour; see README.md).
+
+substitutions:
+  name: bedroom-heat-pump            # no underscores (mDNS)
+  friendly_name: Bedroom Heat Pump
+  cn105_tag: "2026.11.1"
+  # Home Assistant temperature sensor to feed the unit as remote temperature.
+  # Leave commented until chosen, then also uncomment the two marked blocks below.
+  # remote_temp_entity: sensor.bedroom_temperature
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32doit-devkit-v1
+  framework:
+    type: esp-idf
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/echavet/MitsubishiCN105ESPHome
+      ref: ${cn105_tag}
+    components: [cn105]
+
+logger:
+  level: INFO   # logger stays on UART0 (USB); CN105 uses UART2 pins below
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Bedroom Heat Pump AP"
+    password: !secret fallback_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  auth:
+    username: admin
+    password: !secret web_password
+
+status_led:
+  pin: GPIO2   # same LED the HomeSpan build used as status pin
+
+# CN105: unit TX -> GPIO16 (RX2), unit RX -> GPIO17 (TX2), same as Serial2 defaults in the HomeSpan build.
+uart:
+  id: HP_UART
+  baud_rate: 2400
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+
+climate:
+  - platform: cn105
+    id: hp
+    name: None            # entity takes the device name -> climate.bedroom_heat_pump
+    icon: mdi:heat-pump
+    update_interval: 2s
+    visual:
+      min_temperature: 61 °F    # 16 °C
+      max_temperature: 88 °F    # ~31 °C
+      temperature_step:
+        target_temperature: 1 °F
+        current_temperature: 0.5 °C
+    fahrenheit_compatibility: standard   # match Mitsubishi's °F<->°C table so HA and the unit agree
+    supports:
+      mode: [AUTO, HEAT, COOL, DRY, FAN_ONLY]
+      fan_mode: [AUTO, QUIET, LOW, MEDIUM, MIDDLE, HIGH]   # four speeds = LOW, MEDIUM, MIDDLE, HIGH
+      swing_mode: ["OFF", VERTICAL]
+    # --- Remote temperature (uncomment with the homeassistant sensor above) ---
+    # remote_temperature_source:
+    #   sensor_id: ha_remote_temp
+    #   info:
+    #     name: Remote Temp Source
+    # remote_temperature_timeout: 15min
+    # remote_temperature_keepalive_interval: 20s
+    vertical_vane_select:
+      name: Vertical Vane
+    # No horizontal_vane_select: this unit has no horizontal vane.
+    compressor_frequency_sensor:
+      name: Compressor Frequency
+      entity_category: diagnostic
+    outside_air_temperature_sensor:
+      name: Outside Air Temp
+      entity_category: diagnostic
+    stage_sensor:
+      name: Stage
+      entity_category: diagnostic
+    sub_mode_sensor:
+      name: Sub Mode
+      entity_category: diagnostic
+    auto_sub_mode_sensor:
+      name: Auto Sub Mode
+      entity_category: diagnostic
+    input_power_sensor:
+      name: Input Power
+      entity_category: diagnostic
+    kwh_sensor:
+      name: Energy Usage
+      entity_category: diagnostic
+    runtime_hours_sensor:
+      name: Runtime Hours
+      entity_category: diagnostic
+
+sensor:
+  # --- Remote temperature: uncomment together with `remote_temperature_source` in climate above ---
+  # - platform: homeassistant
+  #   id: ha_remote_temp
+  #   entity_id: ${remote_temp_entity}
+  #   internal: true
+  #   # climate wants °C; if the HA sensor reports °F, convert:
+  #   filters:
+  #     - lambda: return (x - 32) * (5.0 / 9.0);
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+    entity_category: diagnostic
